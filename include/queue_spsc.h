@@ -12,60 +12,72 @@ namespace spsc {
 template <typename T>
 class pool {
 
+    struct dummy_tag {};
+
     union node {
         T data_;
         std::atomic<node*> next_;
+
+        explicit node(dummy_tag) noexcept
+            : next_ { nullptr }
+        {}
+
+        ~node() noexcept {}
+
+        template <typename... P>
+        node(P&&... pars)
+            : data_ { std::forward<P>(pars)... }
+        {}
     };
 
-    std::atomic<node*> cursor_ { nullptr };
-    std::atomic<node*> el_     { nullptr };
+    node dummy_ { dummy_tag {} };
+    std::atomic<node*> head_ { &dummy_ };
+    node* tail_ { &dummy_ };
 
 public:
     ~pool() {
-        auto curr = cursor_.load(std::memory_order_relaxed);
+        auto curr = head_.load(std::memory_order_relaxed);
         while (curr != nullptr) {
             auto temp = curr->next_.load(std::memory_order_relaxed);
-            delete curr;
+            if (curr != &dummy_) {
+                delete curr;
+            }
             curr = temp;
         }
     }
 
     bool empty() const {
-        return cursor_.load(std::memory_order_acquire) == nullptr;
+        auto curr = head_.load(std::memory_order_acquire);
+        auto next = curr->next_.load(std::memory_order_acquire);
+        return next == nullptr ||
+               (curr == &dummy_ && next->next_.load(std::memory_order_acquire) == nullptr);
     }
 
     template <typename... P>
     T* alloc(P&&... pars) {
-        auto curr = el_.exchange(nullptr, std::memory_order_relaxed);
-        if (curr == nullptr) {
-            curr = cursor_.load(std::memory_order_acquire);
-            if (curr == nullptr) {
-                return &((new node { std::forward<P>(pars)... })->data_);
+        auto curr = head_.load(std::memory_order_relaxed);
+        auto next = curr->next_.load(std::memory_order_acquire);
+        if (next != nullptr) {
+            head_.store(next, std::memory_order_relaxed);
+            if (curr != &dummy_) {
+                return ::new (&(curr->data_)) T { std::forward<P>(pars)... };
             }
-            while (1) {
-                auto next = curr->next_.load(std::memory_order_relaxed);
-                if (cursor_.compare_exchange_weak(curr, next, std::memory_order_acquire)) {
-                    break;
-                }
+            curr = next;
+            next = curr->next_.load(std::memory_order_acquire);
+            if (next != nullptr) {
+                head_.store(next, std::memory_order_relaxed);
+                return ::new (&(curr->data_)) T { std::forward<P>(pars)... };
             }
         }
-        return ::new (&(curr->data_)) T { std::forward<P>(pars)... };
+        return &((new node { std::forward<P>(pars)... })->data_);
     }
 
     void free(void* p) {
         if (p == nullptr) return;
         auto temp = reinterpret_cast<node*>(p);
-        temp = el_.exchange(temp, std::memory_order_relaxed);
-        if (temp == nullptr) {
-            return;
-        }
-        auto curr = cursor_.load(std::memory_order_relaxed);
-        while (1) {
-            temp->next_.store(curr, std::memory_order_relaxed);
-            if (cursor_.compare_exchange_weak(curr, temp, std::memory_order_release)) {
-                break;
-            }
-        }
+        ::new (&(temp->next_)) std::atomic<node*> { nullptr };
+        tail_->next_.store(temp, std::memory_order_release);
+        tail_ = temp;
     }
 };
 
@@ -139,22 +151,24 @@ public:
     }
 
     bool push(T const & val) {
-        auto id_wt = index_of(wt_.load(std::memory_order_relaxed));
+        auto cur_wt = wt_.load(std::memory_order_relaxed);
+        auto id_wt  = index_of(cur_wt);
         if (id_wt == index_of(rd_.load(std::memory_order_acquire) - 1)) {
             return false; // full
         }
         block_[id_wt] = val;
-        wt_.fetch_add(1, std::memory_order_release);
+        wt_.store(cur_wt + 1, std::memory_order_release);
         return true;
     }
 
     std::tuple<T, bool> pop() {
-        auto id_rd = index_of(rd_.load(std::memory_order_relaxed));
+        auto cur_rd = rd_.load(std::memory_order_relaxed);
+        auto id_rd  = index_of(cur_rd);
         if (id_rd == index_of(wt_.load(std::memory_order_acquire))) {
             return {}; // empty
         }
         auto ret = std::make_tuple(block_[id_rd], true);
-        rd_.fetch_add(1, std::memory_order_release);
+        rd_.store(cur_rd + 1, std::memory_order_release);
         return ret;
     }
 };
